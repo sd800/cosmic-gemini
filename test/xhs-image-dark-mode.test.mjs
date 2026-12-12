@@ -2279,7 +2279,7 @@ test('Live media releases an already transformed preview, its pending hold, and 
   assert.equal(preview.classList.contains('cg-xhs-image-dark-mode'), true);
   preview.classList.add('cg-xhs-image-pending');
   runtime.queued.add(preview); runtime.queue.push({ image: preview, priority: -20 });
-  runtime.isLivePhoto = image => image === preview;
+  runtime.isPlaybackMedia = image => image === preview;
   runtime.observeImage(preview);
   assert.equal(runtime.records.has(preview), false);
   assert.equal(runtime.imagePreviewRecords.has(record), false);
@@ -2303,7 +2303,7 @@ test('Live media discovered while sampling cannot publish or cache a stale stati
   let cached = false;
   runtime.cacheResult = () => { cached = true; };
   const pending = runtime.analyze(preview);
-  runtime.isLivePhoto = image => image === preview;
+  runtime.isPlaybackMedia = image => image === preview;
   finishSample({ data: documentPixels(), width: 64, height: 64 });
   await pending;
   assert.equal(cached, false);

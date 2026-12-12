@@ -14,10 +14,12 @@
   const LONG_PRESS_MOVE_TOLERANCE = 8;
   const POST_OPEN_TRANSITION_MS = 380;
   const CONTROL_RESIZE_SETTLE_MS = 140;
-  const LIVE_PHOTO_SELECTOR = '.live-photo-contain, .live-video-wrapper, .live-img, '
-    + '.xhs-live-player-wrapper, .xhs-live-cover-img, .live-photo-control, .xhs-live-photo-control';
-  const IMAGE_MEDIA_SCOPE = '.img-container, .note-slider-img, .swiper-slide, a.cover, '
-    + '.xhs-live-player-wrapper, .live-video-wrapper';
+  const PLAYBACK_CLASSES = new Set([
+    'video-player-media', 'xgplayer', 'live-photo-contain', 'live-video-wrapper', 'live-img',
+    'xhs-live-player-wrapper', 'xhs-live-cover-img', 'live-photo-control', 'xhs-live-photo-control'
+  ]);
+  const PLAYBACK_SELECTOR = ['video', ...Array.from(PLAYBACK_CLASSES, name => '.' + name)].join(', ');
+  const IMAGE_MEDIA_SCOPE = '.img-container, .note-slider-img, .xhs-live-player-wrapper, .live-video-wrapper';
   const CONTROL_MOTION_PROPERTIES = new Set([
     'transform', '-webkit-transform', 'translate', 'scale',
     'width', 'height', 'left', 'right', 'top', 'bottom'
@@ -626,12 +628,14 @@
       </defs></svg>`;
       document.documentElement.append(filters);
       this.coverFilters = filters;
+      // A slide can acquire a player before the mutation observer runs.
+      const imageOnly = `:not(:is(${PLAYBACK_SELECTOR}), :has(${PLAYBACK_SELECTOR}))`;
       style.textContent = `
-        html .cg-xhs-image-dark-mode { filter: invert(1) hue-rotate(180deg) brightness(var(--cg-xhs-image-brightness, 1)) contrast(.92) saturate(.88) !important; }
-        html .cg-xhs-image-dark-mode-gray { filter: brightness(var(--cg-xhs-image-brightness, 1)) contrast(6) saturate(.9) !important; }
-        html .cg-xhs-image-hidden-dark { filter: url("#${darkFilter}") !important; }
-        html .cg-xhs-image-pending { opacity: 0 !important; }
-        html .cg-xhs-image-opening-background { background-image: none !important; }
+        html .cg-xhs-image-dark-mode${imageOnly} { filter: invert(1) hue-rotate(180deg) brightness(var(--cg-xhs-image-brightness, 1)) contrast(.92) saturate(.88) !important; }
+        html .cg-xhs-image-dark-mode-gray${imageOnly} { filter: brightness(var(--cg-xhs-image-brightness, 1)) contrast(6) saturate(.9) !important; }
+        html .cg-xhs-image-hidden-dark${imageOnly} { filter: url("#${darkFilter}") !important; }
+        html .cg-xhs-image-pending${imageOnly} { opacity: 0 !important; }
+        html .cg-xhs-image-opening-background${imageOnly} { background-image: none !important; }
         html img.avatar-item, html img[src*="sns-avatar"] { filter: brightness(.72) saturate(.9) !important; }
         html .note-detail-follow-btn .follow-button, html button.follow-button.primary { filter: brightness(.76) saturate(.88) !important; }
         /* Keep comment momentum inside the opened post instead of chaining
@@ -688,27 +692,28 @@
       return /(?:^|\.)xhscdn\.com(?:[/:]|$)/i.test(image?.currentSrc || image?.src || '');
     }
 
-    isLivePhoto(image) {
+    isPlaybackMedia(image) {
       if (!image) return false;
-      if (image.matches?.(LIVE_PHOTO_SELECTOR) || image.closest?.(LIVE_PHOTO_SELECTOR)) return true;
+      if (image.matches?.(PLAYBACK_SELECTOR) || image.closest?.(PLAYBACK_SELECTOR)) return true;
       if (this.isOpeningPoster(image)) {
         const first = image.closest?.('.xhs-slider-container')?.querySelector?.(
           '.swiper-slide[data-index="0"], .swiper-slide[data-swiper-slide-index="0"]'
         );
-        if (first?.querySelector?.(LIVE_PHOTO_SELECTOR)) return true;
+        if (first?.querySelector?.(PLAYBACK_SELECTOR)) return true;
       }
-      // The ordinary poster is a sibling of the native Live player/control.
-      // Stay inside this media item: a neighboring Live slide must not exempt
-      // static images elsewhere in the same post or feed.
-      return !!this.imageMediaScope(image)?.querySelector?.(LIVE_PHOTO_SELECTOR);
+      // A poster and its player can be siblings in a recycled media item.
+      // A neighboring video slide must not exempt an independent still image.
+      return !!this.imageMediaScope(image)?.querySelector?.(PLAYBACK_SELECTOR);
     }
 
     imageMediaScope(node) {
-      return node?.closest?.('.swiper-slide, a.cover') || node?.closest?.(IMAGE_MEDIA_SCOPE);
+      const item = node?.closest?.('.swiper-slide, a.cover') || node?.closest?.(IMAGE_MEDIA_SCOPE);
+      if (item || node?.closest?.('.xhs-slider-container, .note-slider')) return item;
+      return node?.closest?.('.media-container');
     }
 
-    releaseLivePhoto(image) {
-      if (!this.isLivePhoto(image)) return false;
+    releasePlaybackMedia(image) {
+      if (!this.isPlaybackMedia(image)) return false;
       const record = this.records.get(image);
       if (record) {
         this.clearRecord(record);
@@ -720,18 +725,23 @@
       return true;
     }
 
-    refreshLivePhotoMutation(mutation) {
+    refreshPlaybackMutation(mutation) {
       const target = mutation.target;
-      if (mutation.type === 'attributes'
-        && (mutation.attributeName !== 'class'
-          || (!target?.matches?.(LIVE_PHOTO_SELECTOR)
-            && !/(?:^|\s)(?:xhs-live-|live-photo-|live-video-wrapper|live-img)/.test(mutation.oldValue || '')))) return;
       const scope = this.imageMediaScope(target);
-      if (scope) {
-        this.collectImages(scope);
-        const poster = scope.closest?.('.xhs-slider-container')?.querySelector?.(':scope > img.ssr-first-image');
-        if (poster) this.observeImage(poster);
+      if (!scope) return;
+      if (mutation.type === 'attributes') {
+        if (mutation.attributeName !== 'class') return;
+        const hadPlayer = (mutation.oldValue || '').split(/\s+/).some(name => PLAYBACK_CLASSES.has(name));
+        const hasPlayer = [...(target.classList || [])].some(name => PLAYBACK_CLASSES.has(name));
+        if (hadPlayer === hasPlayer) return;
+      } else {
+        const hasPlayer = node => node.nodeType === Node.ELEMENT_NODE
+          && (node.matches?.(PLAYBACK_SELECTOR) || node.querySelector?.(PLAYBACK_SELECTOR));
+        if (![...(mutation.addedNodes || []), ...(mutation.removedNodes || [])].some(hasPlayer)) return;
       }
+      this.collectImages(scope);
+      const poster = scope.closest?.('.xhs-slider-container')?.querySelector?.(':scope > img.ssr-first-image');
+      if (poster) this.observeImage(poster);
     }
 
     inlineCommentImage(image) {
@@ -758,7 +768,7 @@
     }
 
     imagePreviewCandidate(image) {
-      if (!image || this.isAvatar(image) || this.isLivePhoto(image)
+      if (!image || this.isAvatar(image) || this.isPlaybackMedia(image)
         || (this.viewerImageContext(image) && !this.imagePreviewImages.has(image))) return false;
       const source = image.currentSrc || image.src || '';
       if (!source || /(?:logo|icon|emoji)/i.test(source)) return false;
@@ -780,7 +790,7 @@
     }
 
     previewGalleryCandidate(image) {
-      if (!image || this.isAvatar(image) || this.isLivePhoto(image)
+      if (!image || this.isAvatar(image) || this.isPlaybackMedia(image)
         || (this.viewerImageContext(image) && !this.imagePreviewImages.has(image))) return false;
       const source = image.currentSrc || image.src || '';
       if (!source || /(?:logo|icon|emoji)/i.test(source)) return false;
@@ -842,7 +852,7 @@
         this.clearImagePreviewGallery();
         return;
       }
-      for (const mutation of mutations) this.refreshLivePhotoMutation(mutation);
+      for (const mutation of mutations) this.refreshPlaybackMutation(mutation);
       const siteClasses = value => String(value || '').split(/\s+/)
         .filter(name => name && !name.startsWith('cg-xhs-image-')).sort().join(' ');
       const siteStyle = value => String(value || '')
@@ -1015,7 +1025,7 @@
     }
 
     armImagePreview(thumbnail) {
-      if (this.isLivePhoto(thumbnail)) return;
+      if (this.isPlaybackMedia(thumbnail)) return;
       this.pendingImagePreview = null;
       const rect = thumbnail.getBoundingClientRect?.();
       const width = rect?.width || thumbnail.clientWidth || thumbnail.naturalWidth || 0;
@@ -1097,7 +1107,7 @@
     }
 
     isContentImage(image, knownCommentKind) {
-      if (!(image instanceof HTMLImageElement) || this.isAvatar(image) || this.isLivePhoto(image)) return false;
+      if (!(image instanceof HTMLImageElement) || this.isAvatar(image) || this.isPlaybackMedia(image)) return false;
       const source = image.currentSrc || image.src || '';
       if (!source || /(?:logo|icon|emoji)/i.test(source)) return false;
       const commentKind = knownCommentKind === undefined
@@ -1214,7 +1224,7 @@
     }
 
     observeImage(image) {
-      if (this.releaseLivePhoto(image)) return;
+      if (this.releasePlaybackMedia(image)) return;
       const commentKind = this.commentImageKind(image);
       if (!this.isContentImage(image, commentKind)) return;
       let record = this.records.get(image);
@@ -1300,7 +1310,7 @@
     }
 
     onViewerMutations(mutations) {
-      if (this.processing) for (const mutation of mutations || []) this.refreshLivePhotoMutation(mutation);
+      if (this.processing) for (const mutation of mutations || []) this.refreshPlaybackMutation(mutation);
       if (this.processing) for (const mutation of mutations || []) {
         // A native class replacement can erase only our classes while leaving
         // every site class unchanged. Repair it before the next frame, rather
@@ -1308,7 +1318,7 @@
         if (mutation.attributeName === 'class') {
           for (const record of this.controlRecords) {
             if (record.visualTarget === mutation.target) this.updateRecordVisual(record);
-            if (record.previewHoldTarget === mutation.target) {
+            if (record.previewHoldTarget === mutation.target && !this.isPlaybackMedia(record.image)) {
               this.setVisualClass(mutation.target, 'cg-xhs-image-pending', true);
             }
           }
@@ -1439,7 +1449,7 @@
         if (mutation.type === 'attributes') {
           const image = this.imageForMutation(mutation.target);
           if (!image) continue;
-          if (this.releaseLivePhoto(image)) continue;
+          if (this.releasePlaybackMedia(image)) continue;
           const commentKind = this.commentImageKind(image);
           let record = this.records.get(image);
           if (!record) {
@@ -1475,7 +1485,7 @@
           }
           continue;
         }
-        this.refreshLivePhotoMutation(mutation);
+        this.refreshPlaybackMutation(mutation);
         if (mutation.removedNodes?.length) needsCleanup = true;
         for (const node of mutation.addedNodes || []) {
           if (node.nodeType === Node.ELEMENT_NODE) this.collectImages(node);
@@ -1506,7 +1516,7 @@
     }
 
     queueImage(image, priority = 0) {
-      if (this.releaseLivePhoto(image)) return;
+      if (this.releasePlaybackMedia(image)) return;
       const record = this.records.get(image);
       if (!this.processing || !record || !this.isContentImage(image, record.commentKind)) return;
       if (this.profileProcessingDisabled(record)) return;
@@ -1728,10 +1738,10 @@
         const backgroundOnly = surface.matches('.xhs-slider-container');
         const source = surface.style?.backgroundImage?.match(/^url\(["']?(.*?)["']?\)$/)?.[1] || '';
         const result = source ? this.cachedResult(null, source) : null;
-        const live = this.isLivePhoto(surface) || (backgroundOnly && surface.querySelector(LIVE_PHOTO_SELECTOR));
+        const playback = this.isPlaybackMedia(surface) || (backgroundOnly && surface.querySelector(PLAYBACK_SELECTOR));
         const ownedByImage = [...this.controlRecords].some(record => record.visualTarget === surface
           || record.previewHoldTarget === surface);
-        if (live || this.disabledProfileKeys.has(profile) || !result || result.kind === 'photo' || ownedByImage) {
+        if (playback || this.disabledProfileKeys.has(profile) || !result || result.kind === 'photo' || ownedByImage) {
           this.clearOpeningSurface(surface);
           continue;
         }
@@ -1785,7 +1795,7 @@
     }
 
     applyCachedResult(record) {
-      if (this.releaseLivePhoto(record?.image)) return false;
+      if (this.releasePlaybackMedia(record?.image)) return false;
       const source = record?.image?.currentSrc || record?.image?.src || '';
       if (!source) return false;
       const cached = this.cachedResult(record.image, source);
@@ -1806,7 +1816,7 @@
     }
 
     holdUnclassifiedPreview(record) {
-      if (this.releaseLivePhoto(record?.image)) return;
+      if (this.releasePlaybackMedia(record?.image)) return;
       if ((!this.imagePreviewImages.has(record.image) && !this.viewerImageContext(record.image))
         || record.result
         || record.imageMode || this.resolvedConcealed(record)) return;
@@ -1853,7 +1863,7 @@
     }
 
     async analyze(image, generation = this.processingGeneration) {
-      if (this.releaseLivePhoto(image)) return;
+      if (this.releasePlaybackMedia(image)) return;
       const record = this.records.get(image);
       if (!record || !this.processing || generation !== this.processingGeneration
         || this.profileProcessingDisabled(record)) return;
@@ -1879,13 +1889,13 @@
         } catch {} finally { clearTimeout(timer); }
       }
       if (!this.processing || generation !== this.processingGeneration
-        || this.releaseLivePhoto(image)
+        || this.releasePlaybackMedia(image)
         || this.profileProcessingDisabled(record)
         || this.records.get(image) !== record || !image.isConnected
         || source !== (image.currentSrc || image.src || '')) return;
       const sample = await this.sampleImage(image);
       if (!this.processing || generation !== this.processingGeneration
-        || this.releaseLivePhoto(image)
+        || this.releasePlaybackMedia(image)
         || this.profileProcessingDisabled(record)
         || this.records.get(image) !== record || !image.isConnected
         || source !== (image.currentSrc || image.src || '')) return;
@@ -1980,7 +1990,7 @@
     }
 
     createControl(record) {
-      if (this.isLivePhoto(record.image) || this.isOpeningPoster(record.image)) return;
+      if (this.isPlaybackMedia(record.image) || this.isOpeningPoster(record.image)) return;
       const imagePreview = this.recordCommentKind(record) === 'preview';
       if (!this.controlLayer || record.button
         || (!imagePreview && !this.viewerForImage(record.image))) return;
@@ -2605,7 +2615,7 @@
     }
 
     updateRecordVisual(record, notify = true) {
-      if (this.releaseLivePhoto(record.image)) return;
+      if (this.releasePlaybackMedia(record.image)) return;
       if (record.imageMode || record.result || this.resolvedConcealed(record)) this.releasePreviewHold(record);
       const grayTheme = record.result?.kind === 'gray-theme';
       const target = this.visualTarget(record.image);

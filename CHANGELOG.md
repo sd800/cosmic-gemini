@@ -2,6 +2,13 @@
 
 [Simplified Chinese](CHANGELOG_zh.md)
 
+## 26.12.12.1 (506) — 2026-12-12
+
+Keep Xiaohongshu videos visible while Image Dark Mode is active.
+
+- Exclude video players and their posters from image filters, hiding, and opening holds.
+- Clear image controls and pending work when an image slot becomes a player. Continue processing neighboring still images and restore image processing if the slot becomes a still image again.
+
 ## 26.11.23.1 (505) — 2026-11-23
 
 Let users start videos from their covers and custom controls with No Autoplay enabled.

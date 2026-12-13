@@ -44,10 +44,35 @@ try {
   audioBytes.writeUInt32LE(16,16);audioBytes.writeUInt16LE(1,20);audioBytes.writeUInt16LE(1,22);
   audioBytes.writeUInt32LE(8000,24);audioBytes.writeUInt32LE(16000,28);
   audioBytes.writeUInt16LE(2,32);audioBytes.writeUInt16LE(16,34);audioBytes.write('data',36);audioBytes.writeUInt32LE(16000,40);
-  await context.route('https://media-controls.test/**',route=>{
+  await context.route(/^https:\/\/(?:media-controls\.test|www\.xiaohongshu\.com)\//,route=>{
     const path=new URL(route.request().url()).pathname;
     if(path==='/clip.webm')return route.fulfill({contentType:'video/webm',body:videoBytes});
     if(path==='/sound.wav')return route.fulfill({contentType:'audio/wav',body:audioBytes});
+    if(path==='/persistent-player')return route.fulfill({contentType:'text/html',body:`<!doctype html><title>Retained video player fixture</title>
+      <style>video{display:block;width:320px;height:180px}video[hidden]{display:none}xg-start{display:block;width:100px;cursor:pointer}</style>
+      <main id="listing">
+        <div id="selected" class="xgplayer"><xg-start class="xgplayer-start">▶</xg-start></div>
+        <div id="adjacent" class="xgplayer"></div>
+      </main>
+      <video id="native" src="/clip.webm" controls muted loop autoplay></video>
+      <video id="passive" src="/clip.webm" muted loop autoplay></video>
+      <script>
+        window.attempt=async video=>{try{await video.play();return 'played';}catch(error){return error.name;}};
+        function create(root, hidden) {
+          const video=document.createElement('video');
+          video.src='/clip.webm';video.muted=true;video.loop=true;video.hidden=hidden;
+          root.append(video);return video;
+        }
+        window.mount=async()=>{
+          window.selectedVideo=create(document.querySelector('#selected'),true);
+          window.adjacentVideo=create(document.querySelector('#adjacent'),false);
+          window.automatic=await attempt(selectedVideo);
+        };
+        document.querySelector('xg-start').onclick=()=>setTimeout(async()=>{
+          window.manual=await attempt(selectedVideo);
+          if(manual==='played')selectedVideo.hidden=false;
+        },120);
+      </script>`});
     if(path==='/pronunciation')return route.fulfill({contentType:'text/html',body:`<!doctype html><title>Pronunciation playback fixture</title>
       <style>button{font:16px system-ui;margin:8px}video{width:160px;height:90px}</style>
       <section><button id="listen" aria-label="Listen to pronunciation">&#128264;</button><video id="animation" src="/clip.webm" muted></video></section>
@@ -176,6 +201,35 @@ try {
     const runtime=window[Symbol.for(key)];if(!runtime)return;
     runtime.userIntentUntil=-1;runtime.mediaIntent=new WeakMap();runtime.playerIntent=new WeakMap();
   },naKey);
+  await command({type:'UI_SET_XHS_IMAGE_DARK_MODE_ENABLED',enabled:true});
+  await command({type:'UI_SET_XHS_IMAGE_DARK_MODE_SETTING',name:'overrideDarkMode',value:true});
+  for(const mode of ['standard','enhanced']){
+    await command({type:'UI_SET_BEHAVIOR_RULE',featureId:'noAutoplay',rule:'xiaohongshu.com',behavior:mode});
+    await page.goto('https://www.xiaohongshu.com/persistent-player');
+    await page.waitForFunction(({key,mode})=>window[Symbol.for(key)]?.active&&window[Symbol.for(key)].mode===mode
+      &&window[Symbol.for('cosmic-gemini.xhs-image-dark-mode.runtime')]?.processing,{key:naKey,mode});
+    await page.evaluate(()=>mount());
+    assert.equal(await page.evaluate(()=>automatic),'NotAllowedError');
+    assert.equal(await page.evaluate(()=>selectedVideo.isConnected),true,mode+' retains the underlying player');
+    await page.locator('xg-start').click();
+    await page.waitForFunction(()=>window.manual);
+    assert.equal(await page.evaluate(()=>manual),'played',mode+' starts the same media after a user click');
+    await page.waitForFunction(()=>selectedVideo.currentTime>0&&!selectedVideo.paused);
+    assert.equal(await page.locator('#selected video').isVisible(),true);
+    const hasVideoFrame=await page.locator('#selected video').evaluate(video=>{
+      const canvas=document.createElement('canvas');canvas.width=canvas.height=1;
+      const context=canvas.getContext('2d');
+      context.drawImage(video,0,0,1,1);
+      const [red,green,blue,alpha]=context.getImageData(0,0,1,1).data;
+      return alpha===255&&blue>green&&green>red&&red>30;
+    });
+    assert.equal(hasVideoFrame,true,mode+' decodes a visible video frame');
+    assert.equal(await page.evaluate(()=>attempt(adjacentVideo)),'NotAllowedError',mode+' still denies adjacent autoplay');
+    assert.equal(await page.locator('#native').evaluate(media=>media.paused),true,mode+' blocks native attribute autoplay');
+    await nativeButton('native');await isPlaying('native');
+    if(mode==='enhanced')assert.equal(await page.locator('#passive').count(),0,'Enhanced still removes unattended media');
+    console.log('PASS: '+mode+' preserves interactive players and blocks autoplay with XHS Image Dark Mode active.');
+  }
   const combinations=[['inactive','inactive'],['standard','inactive'],['enhanced','inactive'],['inactive','standard'],['standard','standard'],['enhanced','standard']];
   for(const [ns,na]of combinations){
     await setMode('nativeScroll',ns);await setMode('noAutoplay',na);

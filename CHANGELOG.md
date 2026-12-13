@@ -2,6 +2,13 @@
 
 [Simplified Chinese](CHANGELOG_zh.md)
 
+## 26.12.13.1 (507) — 2026-12-13
+
+Keep preloaded video players available for manual playback while No Autoplay is enabled.
+
+- Match a play control to its own player even when its video is hidden and a neighboring player is already visible.
+- In Enhanced mode, keep supported video players and videos with native controls mounted, while blocking automatic playback and removing unattended media.
+
 ## 26.12.12.1 (506) — 2026-12-12
 
 Keep Xiaohongshu videos visible while Image Dark Mode is active.

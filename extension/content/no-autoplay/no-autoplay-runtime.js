@@ -9,6 +9,7 @@
   const CONTROL_INTENT_MS = 2000;
   const ASSOCIATED_MEDIA_INTENT_MS = 15000;
   const MAX_ASSOCIATION_PATH_DEPTH = 10;
+  const XGPLAYER_SELECTOR = '.xgplayer';
   const AUDIO_PLAYBACK_TEXT = /(^|[\s:_-])(listen|hear|pronounce|pronunciation|speak|read[\s:_-]+aloud)(?=$|[\s:_-])|收听|朗读|试听|发音|读音|收聽|朗讀|試聽|發音|讀音/;
 
   function randomToken() {
@@ -350,15 +351,19 @@
           return;
         }
       }
-      const { ids, root: targetRoot, targets } = this.controlTargets(path);
+      // A player may keep its video hidden until the play button starts it.
+      // Keep the control local even when a sibling's video is already visible.
+      const playerIndex = path.findIndex(node => typeof node?.matches === 'function' && node.matches(XGPLAYER_SELECTOR));
+      const playerPath = playerIndex === -1 ? path : path.slice(0, playerIndex + 1);
+      const { ids, root: targetRoot, targets } = this.controlTargets(playerPath);
       const declaredTargets = ids.length > 0;
-      const poster = !declaredTargets && path.find(node => node?.getAttribute?.('slot') === 'poster'
+      const poster = !declaredTargets && playerPath.find(node => node?.getAttribute?.('slot') === 'poster'
         && node.parentElement?.hasAttribute?.('poster'));
       if (poster) {
-        this.rememberSurfaceIntent(event, path, poster.parentElement);
+        this.rememberSurfaceIntent(event, playerPath, poster.parentElement);
         return;
       }
-      const controls = path.filter(node => this.isPlaybackControl(node));
+      const controls = playerPath.filter(node => this.isPlaybackControl(node));
       const audioOnly = !declaredTargets && controls.some(node => {
         const label = this.controlText(node).toLowerCase();
         return (AUDIO_PLAYBACK_TEXT.test(label) || /(^|\W)audio(?=$|\W)|音频|音頻/.test(label)) && !/video|视频/.test(label);
@@ -367,19 +372,19 @@
         const now = performance.now(), deadline = now + ASSOCIATED_MEDIA_INTENT_MS;
         // A control in a component must not select a sibling player from an
         // ancestor shared by both components.
-        const shadowBoundary = path.findLast(node => node?.nodeType === 11 && node.host)?.host;
-        const scopes = this.localScopes(path, shadowBoundary);
+        const shadowBoundary = playerPath.findLast(node => node?.nodeType === 11 && node.host)?.host;
+        const scopes = this.localScopes(playerPath, shadowBoundary);
         const localShadow = !!shadowBoundary || scopes.some(node => node.shadowRoot);
         // Explicit ARIA targets take precedence over an unrelated nearby player.
         const association = declaredTargets ? targets : scopes;
-        const documentFallback = !declaredTargets && !localShadow && controls.length > 0;
+        const documentFallback = !declaredTargets && !localShadow && playerIndex === -1 && controls.length > 0;
         this.controlIntent = { scopes: association.map(node => new WeakRef(node)), until: deadline, audioOnly,
           detachedAudioUntil: audioOnly ? now + CONTROL_INTENT_MS : -1,
           targets: declaredTargets ? { ids, root: new WeakRef(targetRoot) } : null };
         const media = this.associatePlaybackIntent(association, deadline, { allowHidden: true,
           documentFallback, audioOnly });
         if (media) this.controlIntent = null;
-        else if (localShadow && !declaredTargets && !audioOnly) this.rememberSurfaceIntent(event, path);
+        else if (localShadow && !declaredTargets && !audioOnly) this.rememberSurfaceIntent(event, playerPath);
         // Media permissions are always scoped. A media-free audio control can
         // start one Web Audio context, rather than unlocking every context.
         if (!media && !declaredTargets && !association.some(node => this.mediaCandidates(node, audioOnly).any)) {
@@ -388,7 +393,7 @@
         }
         return;
       }
-      this.rememberSurfaceIntent(event, path);
+      this.rememberSurfaceIntent(event, playerPath);
     }
 
     isNavigationInput(path) {
@@ -829,8 +834,13 @@
       }
     }
 
-    blockMedia(media) {
+    blockMedia(media, { duringScan = false } = {}) {
       if (!this.active) return;
+      // These players reuse the same video for manual playback. Detaching it
+      // while blocking autoplay can leave a working control with no video surface.
+      const remove = this.mode === 'enhanced' && !(media instanceof HTMLVideoElement
+        && (media.controls === true || (typeof media.closest === 'function' && media.closest(XGPLAYER_SELECTOR))));
+      if (duringScan && !remove && media.paused !== false && !media.hasAttribute('autoplay')) return;
       this.userPlayback.delete(media);
       try { Reflect.apply(this.originalPause, media, []); } catch {}
       try {
@@ -846,7 +856,7 @@
         }
       } catch {}
       this.reportIntervention();
-      if (this.mode === 'enhanced') {
+      if (remove) {
         media.remove();
         return;
       }
@@ -902,11 +912,13 @@
     removeMedia(root) {
       if (!this.active || !root) return;
       if (root instanceof HTMLMediaElement) {
-        if (this.shouldBlockMedia(root)) this.blockMedia(root);
+        if (this.shouldBlockMedia(root)) this.blockMedia(root, { duringScan: true });
         return;
       }
       if (!root.querySelectorAll) return;
-      for (const media of root.querySelectorAll('video,audio')) if (this.shouldBlockMedia(media)) this.blockMedia(media);
+      for (const media of root.querySelectorAll('video,audio')) {
+        if (this.shouldBlockMedia(media)) this.blockMedia(media, { duringScan: true });
+      }
     }
 
     rememberPending(collection, value) {

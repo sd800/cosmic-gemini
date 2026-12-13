@@ -2,6 +2,13 @@
 
 [Simplified Chinese](CHANGELOG_zh.md)
 
+## 26.12.13.3 (509) — 2026-12-13
+
+Make manual audio and video playback more reliable across different player controls.
+
+- Follow explicit playback targets when a custom button is inside a link or when the player rebuilds its video or its container. Keep play actions scoped to their own player, including when another player is already visible.
+- Recognize icon-only listen controls from their playback metadata. In Enhanced mode, keep media with native or explicitly associated play controls available while continuing to block autoplay.
+
 ## 26.12.13.2 (508) — 2026-12-13
 
 Keep manual playback working when a player prepares its video after the user clicks Play.

@@ -11,6 +11,13 @@
   const MAX_ASSOCIATION_PATH_DEPTH = 10;
   const XGPLAYER_SELECTOR = '.xgplayer';
   const AUDIO_PLAYBACK_TEXT = /(^|[\s:_-])(listen|hear|pronounce|pronunciation|speak|read[\s:_-]+aloud)(?=$|[\s:_-])|收听|朗读|试听|发音|读音|收聽|朗讀|試聽|發音|讀音/;
+  const VIDEO_CONTROL_TEXT = /(^|\W)video(?=$|\W)|视频|視頻|影片/;
+  const AUDIO_CONTROL_TEXT = /(^|\W)audio(?=$|\W)|音频|音頻/;
+  const escapeCss = globalThis.CSS?.escape;
+
+  function matchesMediaKind(media, kind) {
+    return !kind || media instanceof (kind === 'audio' ? HTMLAudioElement : HTMLVideoElement);
+  }
 
   function randomToken() {
     if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID();
@@ -364,10 +371,7 @@
         return;
       }
       const controls = playerPath.filter(node => this.isPlaybackControl(node));
-      const audioOnly = !declaredTargets && controls.some(node => {
-        const label = this.controlText(node).toLowerCase();
-        return (AUDIO_PLAYBACK_TEXT.test(label) || /(^|\W)audio(?=$|\W)|音频|音頻/.test(label)) && !/video|视频/.test(label);
-      });
+      const kind = declaredTargets ? null : this.playbackControlKind(controls);
       if (controls.length || targets.length) {
         const now = performance.now(), deadline = now + ASSOCIATED_MEDIA_INTENT_MS;
         // A control in a component must not select a sibling player from an
@@ -378,17 +382,20 @@
         // Explicit ARIA targets take precedence over an unrelated nearby player.
         const association = declaredTargets ? targets : scopes;
         const documentFallback = !declaredTargets && !localShadow && playerIndex === -1 && controls.length > 0;
-        this.controlIntent = { scopes: association.map(node => new WeakRef(node)), until: deadline, audioOnly,
-          detachedAudioUntil: audioOnly ? now + CONTROL_INTENT_MS : -1,
+        this.controlIntent = { scopes: association.map(node => new WeakRef(node)), until: deadline, kind,
+          detachedAudioUntil: kind === 'audio' ? now + CONTROL_INTENT_MS : -1,
           targets: declaredTargets ? { ids, root: new WeakRef(targetRoot) } : null };
-        const media = this.associatePlaybackIntent(association, deadline, { allowHidden: true,
-          documentFallback, audioOnly });
-        if (media) this.controlIntent = null;
-        else if (localShadow && !declaredTargets && !audioOnly) this.rememberSurfaceIntent(event, playerPath);
+        const media = this.associatePlaybackIntent(association, deadline, { documentFallback, kind });
+        if (media) {
+          // An explicit target can be rebuilt while preparing the user's request.
+          if (ids.length === 1 && targets.length === 1) {
+            this.controlIntent.kind = media instanceof HTMLAudioElement ? 'audio' : 'video';
+          } else this.controlIntent = null;
+        } else if (localShadow && !declaredTargets && kind !== 'audio') this.rememberSurfaceIntent(event, playerPath);
         // Media permissions are always scoped. A media-free audio control can
         // start one Web Audio context, rather than unlocking every context.
-        if (!media && !declaredTargets && !association.some(node => this.mediaCandidates(node, audioOnly).any)) {
-          this.controlIntent.documentFallback = documentFallback && !this.mediaCandidates(document, audioOnly).any;
+        if (!media && !declaredTargets && !association.some(node => this.mediaCandidates(node, kind).any)) {
+          this.controlIntent.documentFallback = documentFallback && !this.mediaCandidates(document).any;
           this.userIntentUntil = now + CONTROL_INTENT_MS;
         }
         return;
@@ -403,9 +410,10 @@
           const href = String(node.getAttribute?.('href') || '').trim();
           if (href && !/^(?:#|javascript:)/i.test(href)) return true;
         }
-        // An actual button inside a linked media card owns its activation;
+        // An explicit control inside a linked media card owns its activation;
         // the surrounding link must not invalidate that independent action.
-        if (tag === 'button' || node?.getAttribute?.('role') === 'button') return false;
+        if (tag === 'button' || node?.getAttribute?.('role') === 'button'
+          || node?.getAttribute?.('aria-controls') && this.isPlaybackControl(node)) return false;
       }
       return false;
     }
@@ -413,23 +421,28 @@
     localScopes(path, boundary = null) {
       const scopes = [];
       for (const node of path.slice(0, MAX_ASSOCIATION_PATH_DEPTH)) {
-        if (node === document || node === document.body || node === document.documentElement) break;
+        if (this.isPageScope(node)) break;
         if (node && (node instanceof HTMLMediaElement || typeof node.querySelectorAll === 'function')) scopes.push(node);
         if (node === boundary) break;
       }
       return scopes;
     }
 
+    isPageScope(node) {
+      return node === document || node === document.body || node === document.documentElement
+        || node?.localName === 'main' || node?.getAttribute?.('role') === 'main';
+    }
+
     controlTargets(path) {
       const control = path.find(node => ['button', 'a', 'input'].includes(String(node?.localName || '').toLowerCase())
-        || node?.getAttribute?.('role') === 'button');
+        || node?.getAttribute?.('role') === 'button' || node?.getAttribute?.('aria-controls') && this.isPlaybackControl(node));
       if (!control) return { ids: [], targets: [] };
       const ids = String(control.getAttribute?.('aria-controls') || '').trim().split(/\s+/).filter(Boolean).slice(0, 8);
       if (!ids.length) return { ids, targets: [] };
       let root;
       try { root = control.getRootNode?.() || document; } catch { return { ids: [], targets: [] }; }
-      const targets = ids.map(id => root.getElementById?.(id)).filter(node => node && node !== document.body
-        && node !== document.documentElement && (node instanceof HTMLMediaElement || this.isPlaybackControl(control)));
+      const targets = ids.map(id => root.getElementById?.(id)).filter(node => node && !this.isPageScope(node)
+        && (node instanceof HTMLMediaElement || this.isPlaybackControl(control)));
       return { ids, root, targets };
     }
 
@@ -494,12 +507,12 @@
       return false;
     }
 
-    mediaCandidates(root, audioOnly = false) {
+    mediaCandidates(root, kind = null) {
       try {
         const candidates = root instanceof HTMLMediaElement ? [root] : root.querySelectorAll('video,audio');
         let single = null, visible = null, count = 0;
         for (const media of candidates) {
-          if (!(media instanceof HTMLMediaElement) || media.isConnected === false || audioOnly && !(media instanceof HTMLAudioElement)) continue;
+          if (!(media instanceof HTMLMediaElement) || media.isConnected === false || !matchesMediaKind(media, kind)) continue;
           count += 1; single = media;
           if (this.isVisibleMedia(media)) {
             if (visible) return { any: true, ambiguous: true };
@@ -510,26 +523,26 @@
       } catch { return {}; }
     }
 
-    associatePlaybackIntent(path, deadline, { allowHidden = false, documentFallback = false, audioOnly = false } = {}) {
+    associatePlaybackIntent(scopes, deadline, { documentFallback, kind }) {
       let hidden = null, sawMedia = false;
-      for (const node of this.localScopes(path)) {
-        const candidates = this.mediaCandidates(node, audioOnly);
+      for (const node of scopes) {
+        const candidates = this.mediaCandidates(node, kind);
         sawMedia ||= candidates.any;
         if (candidates.ambiguous) return null;
         if (candidates.visible) {
-          this.rememberPlayerIntent(node, candidates.visible, deadline, audioOnly ? null : candidates);
+          this.rememberPlayerIntent(node, candidates.visible, deadline, kind ? null : candidates);
           return candidates.visible;
         }
-        if (!hidden && allowHidden && candidates.single) hidden = { node, media: candidates.single, candidates };
+        if (!hidden && candidates.single) hidden = { node, media: candidates.single, candidates };
       }
       if (hidden) {
-        this.rememberPlayerIntent(hidden.node, hidden.media, deadline, audioOnly ? null : hidden.candidates);
+        this.rememberPlayerIntent(hidden.node, hidden.media, deadline, kind ? null : hidden.candidates);
         return hidden.media;
       }
       if (documentFallback && !sawMedia) {
         const candidates = this.mediaCandidates(document);
         const media = candidates.visible || candidates.single;
-        if (!candidates.ambiguous && media && (!audioOnly || media instanceof HTMLAudioElement)) {
+        if (!candidates.ambiguous && media && matchesMediaKind(media, kind)) {
           // A detached toolbar may control the document's only player. Never
           // retain document/body as an authorized player for later insertions.
           this.mediaIntent.set(media, deadline);
@@ -550,11 +563,11 @@
 
     hasControlIntent(media) {
       const intent = this.controlIntent;
-      if (!intent || intent.audioOnly && !(media instanceof HTMLAudioElement)) return false;
+      if (!intent || !matchesMediaKind(media, intent.kind)) return false;
       if (intent.until <= performance.now()) { this.controlIntent = null; return false; }
       // Pronunciation players may use new Audio() without attaching it to the
       // DOM. An explicit audio action can select one such request briefly.
-      if (intent.audioOnly && !intent.targets && media instanceof HTMLAudioElement
+      if (intent.kind === 'audio' && !intent.targets && media instanceof HTMLAudioElement
         && media.isConnected === false && intent.detachedAudioUntil > performance.now()) {
         this.controlIntent = null; this.userIntentUntil = -1;
         return true;
@@ -565,26 +578,26 @@
         scopes = intent.targets.ids.map(id => root?.getElementById?.(id));
       }
       for (const scope of scopes) {
-        if (!scope || scope === document.body || scope === document.documentElement || scope === document) continue;
+        if (!scope || this.isPageScope(scope)) continue;
         try {
           if (scope === media || scope.contains?.(media)) {
-            const candidates = this.mediaCandidates(scope, intent.audioOnly);
+            const candidates = this.mediaCandidates(scope, intent.kind);
             if (candidates.ambiguous || (candidates.visible || candidates.single) !== media) return false;
-            this.rememberPlayerIntent(scope, media, intent.until, intent.audioOnly ? null : candidates);
+            this.rememberPlayerIntent(scope, media, intent.until, intent.kind ? null : candidates);
             return true;
           }
           // Explicit targets can contain a video in a different DOM tree.
           if (!intent.targets) continue;
           const shadow = this.shadowMediaScope(media, scope, true);
           if (!shadow) continue;
-          const candidates = this.mediaCandidates(shadow);
+          const candidates = this.mediaCandidates(shadow, intent.kind);
           if (candidates.ambiguous || (candidates.visible || candidates.single) !== media) return false;
           this.controlIntent = null;
           return true;
         } catch {}
       }
       if (intent.documentFallback) {
-        const candidates = this.mediaCandidates(document, intent.audioOnly);
+        const candidates = this.mediaCandidates(document);
         return !candidates.ambiguous && (candidates.visible || candidates.single) === media;
       }
       return false;
@@ -633,24 +646,36 @@
     isPlaybackControl(node) {
       if (!node || typeof node.getAttribute !== 'function') return false;
       if (node === document.body || node === document.documentElement || this.isTextEntry(node) || this.isPlaybackOption(node)) return false;
-      const attribute = name => String(node.getAttribute(name) || '');
-      const metadata = [
-        attribute('aria-label'), attribute('title'), attribute('data-action'),
-        attribute('data-testid'), attribute('data-control'), attribute('id'),
-        typeof node.className === 'string' ? node.className : node.className?.baseVal || ''
-      ].join(' ').replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase();
+      const metadata = this.controlMetadata(node);
       if (/auto[\s:_-]*play|playback[\s:_-]*(?:speed|rate)|自动播放|播放速度/.test(metadata)) return false;
       const metadataSignalsPlayback = AUDIO_PLAYBACK_TEXT.test(metadata)
         || /(^|[\s:_-])(play|replay|resume|unmute)(?=$|[\s:_-])|播放|重播|解除静音|取消静音/.test(metadata)
         || (/(^|[\s:_-])start(?=$|[\s:_-])/.test(metadata) && /(media|video|audio|player)/.test(metadata));
       if (metadataSignalsPlayback) return true;
       const tagName = String(node.localName || node.tagName || '').toLowerCase();
-      const role = attribute('role').toLowerCase();
+      const role = String(node.getAttribute('role') || '').toLowerCase();
       if (!['button', 'a', 'input'].includes(tagName) && role !== 'button') return false;
       const text = this.controlText(node).toLowerCase();
       if (/auto[\s:_-]*play|playback[\s:_-]*(?:speed|rate)|自动播放|播放速度/.test(text)) return false;
       return AUDIO_PLAYBACK_TEXT.test(text)
         || /(^|\s)(play|replay|resume|unmute)(?=$|\s)|播放|重播|解除静音|取消静音|^[▶►▷⏵⏯]\uFE0F?$/.test(text);
+    }
+
+    controlMetadata(node) {
+      const attributes = ['aria-label', 'title', 'data-action', 'data-testid', 'data-control', 'id'];
+      const className = typeof node.className === 'string' ? node.className : node.className?.baseVal || '';
+      return [...attributes.map(name => node.getAttribute(name)), className]
+        .join(' ').replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase();
+    }
+
+    playbackControlKind(controls) {
+      for (const node of controls) {
+        for (const description of [this.controlText(node).toLowerCase(), this.controlMetadata(node)]) {
+          if (VIDEO_CONTROL_TEXT.test(description)) return 'video';
+          if (AUDIO_CONTROL_TEXT.test(description) || AUDIO_PLAYBACK_TEXT.test(description)) return 'audio';
+        }
+      }
+      return null;
     }
 
     isTextEntry(node) {
@@ -769,7 +794,7 @@
       if (!this.mediaPlayers.get(media)?.deref()) {
         let node = media.parentElement || media.parentNode || null;
         for (let depth = 0; node && depth < MAX_ASSOCIATION_PATH_DEPTH; depth += 1) {
-          if (node === document.body || node === document.documentElement || node === document) break;
+          if (this.isPageScope(node)) break;
           const candidates = this.mediaCandidates(node);
           if (candidates.any) {
             // Authorization must never seed a sibling's intent while guessing
@@ -839,12 +864,29 @@
       }
     }
 
+    hasManualControl(media) {
+      if (media.controls === true || media instanceof HTMLVideoElement
+        && typeof media.closest === 'function' && media.closest(XGPLAYER_SELECTOR)) return true;
+      // Keep an explicitly targeted player available in Enhanced mode. The
+      // reference alone grants no playback permission.
+      if (media.isConnected === false || typeof escapeCss !== 'function') return false;
+      const selectors = [];
+      let node = media;
+      for (let depth = 0; node && depth < MAX_ASSOCIATION_PATH_DEPTH && !this.isPageScope(node); depth += 1) {
+        if (node.id && node.id.length <= 512) selectors.push(`[aria-controls~="${escapeCss(node.id)}"]`);
+        node = node.parentElement;
+      }
+      if (!selectors.length) return false;
+      const root = media.getRootNode?.();
+      for (const control of root?.querySelectorAll?.(selectors.join(',')) || []) {
+        if (this.isPlaybackControl(control)) return true;
+      }
+      return false;
+    }
+
     blockMedia(media, { duringScan = false } = {}) {
       if (!this.active) return;
-      // These players reuse the same video for manual playback. Detaching it
-      // while blocking autoplay can leave a working control with no video surface.
-      const remove = this.mode === 'enhanced' && !(media instanceof HTMLVideoElement
-        && (media.controls === true || (typeof media.closest === 'function' && media.closest(XGPLAYER_SELECTOR))));
+      const remove = this.mode === 'enhanced' && !this.hasManualControl(media);
       if (duringScan && !remove && media.paused !== false && !media.hasAttribute('autoplay')) return;
       this.userPlayback.delete(media);
       try { Reflect.apply(this.originalPause, media, []); } catch {}

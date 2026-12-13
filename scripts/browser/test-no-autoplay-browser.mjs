@@ -48,6 +48,51 @@ try {
     const path=new URL(route.request().url()).pathname;
     if(path==='/clip.webm')return route.fulfill({contentType:'video/webm',body:videoBytes});
     if(path==='/sound.wav')return route.fulfill({contentType:'audio/wav',body:audioBytes});
+    if(path==='/manual-entry-points'){
+      const variant=new URL(route.request().url()).searchParams.get('variant');
+      const custom=variant==='custom-aria';
+      const nativeAudio=variant==='native-audio';
+      const iconAudio=variant==='icon-audio';
+      const local=variant==='local';
+      const strip=variant==='control-strip';
+      const wrapper=variant.startsWith('controlled-wrapper');
+      const target=nativeAudio?'<audio id="target" src="/sound.wav" controls autoplay muted loop></audio>':iconAudio?'':
+        `<video id="target" src="/clip.webm" ${variant==='controlled'||wrapper?'':'controls'} muted loop ${strip?'':'hidden'}></video>`;
+      const control=nativeAudio?'':iconAudio?'<button id="trigger" data-action="listen">▶</button>':custom?
+        '<a href="/details"><media-play-control id="trigger" aria-label="Play video" aria-controls="target">▶</media-play-control></a>':
+        `<button id="trigger" ${local||strip?'':`aria-controls="${wrapper?'player':'target'}"`}>Play video</button>`;
+      const player=strip?`<div><section>${control}<video id="companion" src="/clip.webm" controls muted hidden></video></section>${target}</div>`:
+        `<section>${control}${local?target:''}</section>`;
+      return route.fulfill({contentType:'text/html',body:`<!doctype html><title>Manual media entry points</title>
+        <style>video{width:240px;height:140px}video[hidden]{display:none}media-play-control{display:inline-block;padding:8px}</style>
+        <main>${player}<video id="other" src="/clip.webm" controls muted loop></video></main>
+        ${local||strip?'':wrapper?`<div id="player">${target}</div>`:target}
+        <script>
+          const variant=${JSON.stringify(variant)};
+          const attempt=async media=>{try{await media.play();return 'played';}catch(error){return error.name;}};
+          window.attemptTarget=()=>attempt(document.querySelector('#target'));
+          const trigger=document.querySelector('#trigger');
+          if(trigger)trigger.onclick=event=>{
+            event.preventDefault();
+            setTimeout(async()=>{
+              window.neighborRequest=attempt(document.querySelector('#other'));
+              if(variant==='control-strip')window.companionRequest=attempt(document.querySelector('#companion'));
+              let media=document.querySelector('#target');
+              if(variant==='aria-replace'&&media){
+                const replacement=media.cloneNode();media.replaceWith(replacement);media=replacement;
+              }
+              if(variant==='controlled-wrapper-replace'&&media){
+                const player=document.querySelector('#player');
+                const replacement=player.cloneNode(true);player.replaceWith(replacement);media=replacement.querySelector('video');
+              }
+              if(variant==='icon-audio'){media=new Audio('/sound.wav');media.muted=true;media.loop=true;}
+              window.selectedMedia=media;
+              window.playResult=media?await attempt(media):'missing';
+              if(playResult==='played')media.hidden=false;
+            },120);
+          };
+        </script>`});
+    }
     if(path==='/persistent-player')return route.fulfill({contentType:'text/html',body:`<!doctype html><title>Retained video player fixture</title>
       <style>video{display:block;width:320px;height:180px}video[hidden]{display:none}xg-start{display:block;width:100px;cursor:pointer}</style>
       <main id="listing">
@@ -217,6 +262,31 @@ try {
     const runtime=window[Symbol.for(key)];if(!runtime)return;
     runtime.userIntentUntil=-1;runtime.mediaIntent=new WeakMap();runtime.playerIntent=new WeakMap();
   },naKey);
+  const manualFailures=[];
+  for(const mode of ['standard','enhanced']){
+    await setMode('noAutoplay',mode);
+    for(const variant of ['native-audio','local','control-strip','aria-replace','custom-aria','controlled','controlled-wrapper','controlled-wrapper-replace','icon-audio']){
+      await page.goto('https://media-controls.test/manual-entry-points?variant='+variant);
+      await page.waitForFunction(({key,mode})=>window[Symbol.for(key)]?.active&&window[Symbol.for(key)].mode===mode,{key:naKey,mode});
+      try {
+        if(variant==='native-audio'){
+          assert.equal(await page.locator('#target').count(),1,'native audio controls remain mounted');
+          assert.equal(await page.locator('#target').evaluate(audio=>audio.paused),true,'native audio autoplay remains blocked');
+          await nativeButton('target');
+          await page.waitForFunction(()=>document.querySelector('#target')?.currentTime>0,{},{timeout:2500});
+        }else{
+          if(variant!=='icon-audio')assert.equal(await page.evaluate(()=>attemptTarget()),'NotAllowedError','the presence of a control cannot authorize autoplay');
+          await page.locator('#trigger').click();
+          await page.waitForFunction(()=>window.playResult,{},{timeout:2500});
+          assert.deepEqual(await page.evaluate(async()=>[playResult,await neighborRequest]),['played','NotAllowedError']);
+          if(variant==='control-strip')assert.equal(await page.evaluate(()=>companionRequest),'NotAllowedError');
+          await page.waitForFunction(()=>selectedMedia?.currentTime>0,{},{timeout:2500});
+        }
+      }catch(error){manualFailures.push(`${mode} / ${variant}: ${error.message}`);}
+    }
+  }
+  assert.deepEqual(manualFailures,[],'native and custom controls allow only the selected media to start');
+  console.log('PASS: native audio, hidden local video, ARIA replacements, custom controls, and icon-only pronunciation in both modes.');
   await command({type:'UI_SET_XHS_IMAGE_DARK_MODE_SETTING',name:'overrideDarkMode',value:true});
   async function checkPlayer(mode,preparation,{imageDark,keyboard}){
     await page.goto('https://www.xiaohongshu.com/persistent-player?prepare='+preparation);

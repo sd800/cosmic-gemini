@@ -544,7 +544,7 @@
       if (player === media) return;
       candidates ||= this.mediaCandidates(player);
       if (candidates.ambiguous || (candidates.visible || candidates.single) !== media) return;
-      this.playerIntent.set(player, deadline);
+      this.playerIntent.set(player, { deadline, video: media instanceof HTMLVideoElement });
       this.mediaPlayers.set(media, new WeakRef(player));
     }
 
@@ -683,7 +683,13 @@
       let node = media;
       for (let depth = 0; node && depth < MAX_ASSOCIATION_PATH_DEPTH; depth += 1) {
         if (this.authorizedPlayers.has(node)) return true;
-        if ((this.playerIntent.get(node) || -1) > now && this.mediaCandidates(node).visible === media) return true;
+        const intent = this.playerIntent.get(node);
+        if (intent?.deadline > now) {
+          // A player can replace its video and keep it hidden until playback starts.
+          const candidates = this.mediaCandidates(node);
+          const sameKind = intent.video === (media instanceof HTMLVideoElement);
+          if (!candidates.ambiguous && (candidates.visible === media || sameKind && candidates.single === media)) return true;
+        }
         node = node.parentElement || node.parentNode || node.host || null;
       }
       return false;
@@ -825,10 +831,9 @@
 
     onPlaybackStopped(event) {
       if (!this.active || event.isTrusted !== true || !(event.target instanceof HTMLMediaElement)) return;
-      // A deliberate player remains authorized through buffering, pauses,
-      // replay, and source/quality changes. Only this document's lifetime owns it.
+      // Preparing a source can emit emptied before a user's first play starts.
+      // Retire the previous blocked request while the gesture keeps its normal deadline.
       if (event.type === 'emptied') {
-        this.mediaIntent.delete(event.target);
         this.pendingAudio.delete(event.target);
         this.pendingVideo.delete(event.target);
       }

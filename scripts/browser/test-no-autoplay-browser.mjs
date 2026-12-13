@@ -57,6 +57,7 @@ try {
       <video id="native" src="/clip.webm" controls muted loop autoplay></video>
       <video id="passive" src="/clip.webm" muted loop autoplay></video>
       <script>
+        const preparation=new URLSearchParams(location.search).get('prepare');
         window.attempt=async video=>{try{await video.play();return 'played';}catch(error){return error.name;}};
         function create(root, hidden) {
           const video=document.createElement('video');
@@ -64,14 +65,29 @@ try {
           root.append(video);return video;
         }
         window.mount=async()=>{
-          window.selectedVideo=create(document.querySelector('#selected'),true);
+          window.selectedVideo=create(document.querySelector('#selected'),preparation!=='direct-reload');
           window.adjacentVideo=create(document.querySelector('#adjacent'),false);
+          const control=preparation==='direct-reload'?selectedVideo:document.querySelector('xg-start');
+          control.onclick=start;
           window.automatic=await attempt(selectedVideo);
         };
-        document.querySelector('xg-start').onclick=()=>setTimeout(async()=>{
+        function start(){setTimeout(async()=>{
+          window.adjacentAttempt=attempt(adjacentVideo);
+          if(preparation.endsWith('reload')){
+            selectedVideo.hidden=true;
+            const emptied=new Promise(resolve=>selectedVideo.addEventListener('emptied',resolve,{once:true}));
+            selectedVideo.src='/clip.webm?selected';selectedVideo.load();
+            await emptied;
+          }else if(preparation==='replace'){
+            const parent=selectedVideo.parentElement;
+            selectedVideo.remove();
+            const audio=new Audio('/sound.wav');audio.muted=true;parent.append(audio);
+            window.hiddenAudio=await attempt(audio);audio.remove();
+            selectedVideo=create(parent,true);
+          }
           window.manual=await attempt(selectedVideo);
           if(manual==='played')selectedVideo.hidden=false;
-        },120);
+        },120);}
       </script>`});
     if(path==='/pronunciation')return route.fulfill({contentType:'text/html',body:`<!doctype html><title>Pronunciation playback fixture</title>
       <style>button{font:16px system-ui;margin:8px}video{width:160px;height:90px}</style>
@@ -201,22 +217,28 @@ try {
     const runtime=window[Symbol.for(key)];if(!runtime)return;
     runtime.userIntentUntil=-1;runtime.mediaIntent=new WeakMap();runtime.playerIntent=new WeakMap();
   },naKey);
-  await command({type:'UI_SET_XHS_IMAGE_DARK_MODE_ENABLED',enabled:true});
   await command({type:'UI_SET_XHS_IMAGE_DARK_MODE_SETTING',name:'overrideDarkMode',value:true});
-  for(const mode of ['standard','enhanced']){
-    await command({type:'UI_SET_BEHAVIOR_RULE',featureId:'noAutoplay',rule:'xiaohongshu.com',behavior:mode});
-    await page.goto('https://www.xiaohongshu.com/persistent-player');
-    await page.waitForFunction(({key,mode})=>window[Symbol.for(key)]?.active&&window[Symbol.for(key)].mode===mode
-      &&window[Symbol.for('cosmic-gemini.xhs-image-dark-mode.runtime')]?.processing,{key:naKey,mode});
+  async function checkPlayer(mode,preparation,{imageDark,keyboard}){
+    await page.goto('https://www.xiaohongshu.com/persistent-player?prepare='+preparation);
+    await page.waitForFunction(({key,mode,imageDark,keyboard})=>window[Symbol.for(key)]?.active&&window[Symbol.for(key)].mode===mode
+      &&!!window[Symbol.for('cosmic-gemini.xhs-image-dark-mode.runtime')]?.processing===imageDark
+      &&!!window[Symbol.for('cosmic-gemini.xhs-navigation.runtime')]?.enabled===keyboard,{key:naKey,mode,imageDark,keyboard});
     await page.evaluate(()=>mount());
     assert.equal(await page.evaluate(()=>automatic),'NotAllowedError');
     assert.equal(await page.evaluate(()=>selectedVideo.isConnected),true,mode+' retains the underlying player');
-    await page.locator('xg-start').click();
+    if(preparation.endsWith('reload'))await page.waitForFunction(()=>selectedVideo.readyState>=2);
+    await page.locator(preparation==='direct-reload'?'#selected video':'xg-start').click();
     await page.waitForFunction(()=>window.manual);
-    assert.equal(await page.evaluate(()=>manual),'played',mode+' starts the same media after a user click');
+    assert.equal(await page.evaluate(()=>manual),'played',mode+' starts after a user click with '+preparation);
+    assert.equal(await page.evaluate(()=>adjacentAttempt),'NotAllowedError','a waiting player cannot allow its neighbor to autoplay');
+    if(preparation==='replace')assert.equal(await page.evaluate(()=>hiddenAudio),'NotAllowedError','a waiting video cannot start hidden audio');
     await page.waitForFunction(()=>selectedVideo.currentTime>0&&!selectedVideo.paused);
     assert.equal(await page.locator('#selected video').isVisible(),true);
     const hasVideoFrame=await page.locator('#selected video').evaluate(video=>{
+      for(let node=video;node;node=node.parentElement){
+        const style=getComputedStyle(node);
+        if(style.visibility!=='visible'||Number(style.opacity)===0||style.filter!=='none')return false;
+      }
       const canvas=document.createElement('canvas');canvas.width=canvas.height=1;
       const context=canvas.getContext('2d');
       context.drawImage(video,0,0,1,1);
@@ -228,7 +250,21 @@ try {
     assert.equal(await page.locator('#native').evaluate(media=>media.paused),true,mode+' blocks native attribute autoplay');
     await nativeButton('native');await isPlaying('native');
     if(mode==='enhanced')assert.equal(await page.locator('#passive').count(),0,'Enhanced still removes unattended media');
-    console.log('PASS: '+mode+' preserves interactive players and blocks autoplay with XHS Image Dark Mode active.');
+    console.log(`PASS: ${mode}, ${preparation}, XHS Image Dark Mode ${imageDark}, XHS Keyboard Navigation ${keyboard}.`);
+  }
+  const playerCases=[
+    {imageDark:false,keyboard:false,preparations:['reload','direct-reload','replace']},
+    {imageDark:true,keyboard:false,preparations:['reload']},
+    {imageDark:false,keyboard:true,preparations:['replace']},
+    {imageDark:true,keyboard:true,preparations:['reuse','reload','direct-reload','replace']}
+  ];
+  for(const settings of playerCases){
+    await command({type:'UI_SET_XHS_IMAGE_DARK_MODE_ENABLED',enabled:settings.imageDark});
+    await command({type:'UI_SET_ENABLED',featureId:'xhsNavigation',enabled:settings.keyboard});
+    for(const mode of ['standard','enhanced']){
+      await command({type:'UI_SET_BEHAVIOR_RULE',featureId:'noAutoplay',rule:'xiaohongshu.com',behavior:mode});
+      for(const preparation of settings.preparations)await checkPlayer(mode,preparation,settings);
+    }
   }
   const combinations=[['inactive','inactive'],['standard','inactive'],['enhanced','inactive'],['inactive','standard'],['standard','standard'],['enhanced','standard']];
   for(const [ns,na]of combinations){

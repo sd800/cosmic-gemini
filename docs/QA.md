@@ -66,6 +66,8 @@ The focused suite covers configuration isolation, current-site overrides, exact 
 
 Run `scripts/browser/test-xhs-video-browser.mjs` in isolated Chrome with `PDF_VIEWER_PLAYWRIGHT` and `PDF_VIEWER_CHROME` set. The test reuses a styled image slide for a player, samples the actual video pixels, verifies that pending holds clear before paint, and checks that neighboring still images and recycled static slides still transform.
 
+Verify that XHS player controls still start a video after its source is reset or its hidden video element is replaced. Run `scripts/browser/test-no-autoplay-browser.mjs` for both No Autoplay modes with XHS Image Dark Mode and XHS Keyboard Navigation enabled separately, together, and disabled. Check that the picture appears and another player still cannot autoplay during setup.
+
 ## Document formats and Customs safety verification
 
 - `npm test`: includes new format preflight, generated legacy Word/PPT containers, cycle/encryption rejection, XLS cached values and merged cells, RTF Unicode/fields, ODF repeats and external resource handling, and EML MIME parsing and inert attachments.

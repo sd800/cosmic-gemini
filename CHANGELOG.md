@@ -2,6 +2,13 @@
 
 [Simplified Chinese](CHANGELOG_zh.md)
 
+## 26.12.13.2 (508) — 2026-12-13
+
+Keep manual playback working when a player prepares its video after the user clicks Play.
+
+- Preserve the current playback intent when loading a source emits an `emptied` event. Clear the obsolete blocked request.
+- Honor the same play request when a player replaces its video before showing it. Neighboring players remain subject to autoplay blocking.
+
 ## 26.12.13.1 (507) — 2026-12-13
 
 Keep preloaded video players available for manual playback while No Autoplay is enabled.
